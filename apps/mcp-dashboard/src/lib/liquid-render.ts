@@ -19,9 +19,38 @@
 // (operator-customized prompts), and we want render to succeed (empty
 // substitution) rather than throw.
 
-import { Liquid } from 'liquidjs'
+import { Liquid, toValue } from 'liquidjs'
 
-const engine = new Liquid({ strictFilters: true, strictVariables: false })
+/**
+ * Output hook: print structured values as compact JSON.
+ *
+ * LiquidJS turns a `{{ value }}` into text with `String(value)` (arrays are
+ * joined element by element first), so a plain object reaches the prompt as
+ * the literal `[object Object]`. `high_water_mark` is opaque jsonb and agents
+ * do save objects there (`{"posts":"2026-12-21","video":"2026-12-07"}`), which
+ * hid the cutoff from the agent. Plain objects and arrays are serialized
+ * here instead; every other value (strings, numbers, booleans, nil, Liquid
+ * drops) is returned untouched and renders exactly as before.
+ *
+ * This runs at output time, after filters, so the context value itself stays
+ * an object: `{{ high_water_mark.posts }}`, `{{ high_water_mark | json }}`
+ * and `{% for pair in high_water_mark %}` keep working.
+ */
+function structuredValuesAsJson(value: unknown): unknown {
+  const v = toValue(value)
+  if (v === null || typeof v !== 'object') return value
+  const proto = Object.getPrototypeOf(v)
+  const isPlain = Array.isArray(v) || proto === Object.prototype || proto === null
+  return isPlain ? JSON.stringify(v) : value
+}
+
+const engine = new Liquid({
+  strictFilters: true,
+  strictVariables: false,
+  // liquidjs types this hook as returning a string, but it stringifies the
+  // hook's result itself, so handing other values back unchanged is safe.
+  outputEscape: structuredValuesAsJson as (value: unknown) => string,
+})
 
 export type RenderContext = {
   creator_name: string
@@ -64,10 +93,9 @@ const FIRST_RUN_HWM_PLACEHOLDER =
  * When it's null (first-run case), we substitute a friendly
  * `(none — first run, pull recent posts)` string so the rendered prompt
  * doesn't end up with a `  \n\n` blank-substitution hole where the hwm
- * would normally appear. LiquidJS stringifies non-primitive values via
- * `String(...)` which produces `[object Object]` for plain objects —
- * usable but ugly. Templates that want pretty rendering can use
- * `{{ high_water_mark | json }}`.
+ * would normally appear. An object or array mark prints as compact JSON
+ * (see `structuredValuesAsJson`), so `{{ high_water_mark }}` is readable
+ * whatever shape the agent saved.
  *
  * Errors raised by liquidjs during render bubble up — pull_queue_item
  * surfaces them as `template_render_failed` ToolErrors so the agent can
